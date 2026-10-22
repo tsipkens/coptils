@@ -116,7 +116,7 @@ def Em2k(Em_vec, n=N):
     def objective(k, n, target_Em):
         return Em(n, k) - target_Em
 
-    # Filter for values that are above/below peak. 
+    # Filter for values that are above/below peak Em, beyond which a second algorithm is needed. 
     kmax = minimize_scalar(lambda x: -Em(n, x))['x']
     Em_split = Em(n, kmax)
     filter = Em_vec < Em_split
@@ -164,7 +164,7 @@ def urbach(lam, k0, lam_g, lam_u, lam_c):
 
 def tauc_urbach(lam, k0, lam_g, lam_u, lam_c=None):
     # If lam_c is not provided:
-    # compute it form lam_g and lam_u so the log-derivative is continuous.
+    # compute it from lam_g and lam_u so the log-derivative is continuous.
     if lam_c is None:
         lam_c = lam_c_fun(lam_g, lam_u)
 
@@ -227,9 +227,16 @@ def phi(z):
     """Standard normal pdf."""
     return np.exp(-0.5 * z**2) / np.sqrt(2.0 * np.pi)
 
-def logn_terms(lam_r, sg):
+def logn_terms(lam_r_hat, sg):
+    # Handle GSD.
     s = np.log(sg)
     s2 = s**2
+
+    # Term related to negative moment.
+    m1 = np.exp(0.5 * s2)
+
+    # Get geometric mean.
+    lam_r = lam_r_hat / m1
     
     # Form intermediate arguments (z-scores)
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -238,32 +245,52 @@ def logn_terms(lam_r, sg):
     zeta1 = (log_lam_r + 1 * s2) / s
     zeta2 = (log_lam_r + 2 * s2) / s
 
-    # Term related to negative moment.
-    m1 = np.exp(0.5 * s2)
+    return zeta0, zeta1, zeta2, m1, lam_r
 
-    return zeta0, zeta1, zeta2, m1
+def a(lam_r_hat, sg):
+    # Evaluate zeta values for the given sigma_g
+    zeta0, zeta1, zeta2, m1, lam_r = logn_terms(lam_r_hat, sg)
+    
+    # Evaluate Phi values for each zeta
+    phi_z0 = Phi(zeta0)
+    phi_z1 = Phi(zeta1)
+    phi_z2 = Phi(zeta2)
+    
+    # Compute the Phi ratios
+    phi_r1 = phi_z1 / phi_z0
+    phi_r2 = phi_z2 / phi_z0
 
-def logn_tauc(lam_g, sg, lam, k0=K0):
+    return 1.0 - 2.0 * phi_r1 * lam_r_hat + m1**2 * phi_r2 * (lam_r_hat ** 2)
+
+def o(lam_r_hat, sg):
+    # Evaluate zeta values for the given sigma_g
+    zeta0, zeta1, _, _, lam_r = logn_terms(lam_r_hat, sg)
+    
+    # Evaluate Phi values for each zeta
+    phi_z0 = Phi(zeta0)
+    phi_z1 = Phi(zeta1)
+    
+    # Compute the Phi ratios
+    phi_r1 = phi_z1 / phi_z0
+    
+    # Construct numerator and denominator components
+    numerator = (1.0 - phi_r1 * lam_r_hat) ** 2
+    denominator = a(lam_r_hat, sg)
+    
+    return numerator / denominator
+
+def logn_tauc(*args, **kwargs):
+    return k_logn(*args, **kwargs)
+
+def k_logn(lam_g_hat, sg, lam, k0=K0):
     """
-    Evaluates the integral of H(l) * (1 - l/x)^2 * exp(-0.5 * (ln(x) - m)^2 / s^2) d(ln x)
-    from l to infinity (where H(l) = 1 when x > l).
-    
-    Parameters:
-    l (float): Lower truncation bound (must be > 0)
-    m (float): Parameter 'm' (mean of ln(x))
-    s (float): Parameter 's' (standard deviation of ln(x), must be > 0)
-    
-    Returns:
-    float: The analytical value of the integral
+    Evaluated overdispersed lognormal Tauc model.
     """
-    lam_g = lam_g - 1/2 * np.exp(np.log(sg)**2)
-    lam_r = lam / lam_g
-    zeta0, zeta1, zeta2, m1 = logn_terms(lam_r, sg)
-    
+    lam_r_hat = lam / lam_g_hat
+    zeta0, _, _, _, _ = logn_terms(lam_r_hat, sg)
+
     # Total combined integral value
-    k = k0 * (Phi(zeta0) + \
-              -2 * m1 * Phi(zeta1) * lam_r + \
-              m1 ** 4 * Phi(zeta2) * lam_r**2)
+    k = k0 * Phi(zeta0) * a(lam_r_hat, sg)
     
     return k
 
@@ -300,8 +327,8 @@ def logn_tauc(lam_g, sg, lam, k0=K0):
 #     return k0 * (term0 + term_neg1 + term_neg2 + term_neg3)
 
 
-def mie_mac_logn_tauc(lam_g, sg, lam, d, n=N, rho=RHOM, k0=K0):
-    k = logn_tauc(lam_g, sg, lam, k0=k0)
+def mie_mac_logn_tauc(lam_g_hat, sg, lam, d, n=N, rho=RHOM, k0=K0):
+    k = k_logn(lam_g_hat, sg, lam, k0=k0)
     return mie_mac(lam, d=d, k=k, n=n, rho=rho)
 
 # def w_logn_tauc(lam_g, sg, lam):
@@ -325,28 +352,28 @@ def mie_mac_logn_tauc(lam_g, sg, lam, d, n=N, rho=RHOM, k0=K0):
     
 #     return w
 
-def w_logn_tauc(lam_g, sg, lam):
+def w_logn_tauc(*args, **kwargs):
+    return w_logn(*args, **kwargs)
+
+def w_logn(lam_g_hat, sg, lam):
     """
     Evaluates w = -d(ln k) / d(ln lam) for the logn_tauc system.
     """
-    lam_g = lam_g - 1/2 * np.exp(np.log(sg)**2)
-    lam_r = lam / lam_g
-    zeta0, zeta1, zeta2, m1 = logn_terms(lam_r, sg)
+    lam_r_hat = lam / lam_g_hat
+    zeta0, zeta1, zeta2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
     # Numerator components
-    numerator1 = 2.0 * m1 * lam_r * Phi(zeta1) - \
-                 2.0 * m1**4 * lam_r**2 * Phi(zeta2)
+    numerator1 = 2.0 * lam_r_hat * Phi(zeta1) - \
+                 2.0 * m1**2 * lam_r_hat**2 * Phi(zeta2)
                  
     numerator2 = (1.0 / np.log(sg)) * (phi(zeta0) - \
                                        2.0 * m1 * phi(zeta1) * lam_r + \
                                        m1**4 * phi(zeta2) * lam_r**2)
-                                       
+    
     numerator = numerator1 + numerator2
     
     # Denominator components
-    denominator = Phi(zeta0) - \
-                  2.0 * m1 * lam_r * Phi(zeta1) + \
-                  m1**4 * lam_r**2 * Phi(zeta2)
+    denominator = Phi(zeta0) * a(lam_r_hat, sg)
     
     # Return w = - d(ln k) / d(ln lam)
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -366,8 +393,8 @@ def w2lam_g_logn(w_target, sg, lam, tol=1e-8, maxiter=50):
     lam_g_init = np.array(lam * (2 + w_target) / w_target, dtype=float, copy=True)
 
     # Objective function: f(lam_g) = w_logn_tauc - w_target = 0
-    def objective(lam_g):
-        return w_logn_tauc(lam_g, sg, lam) - w_target
+    def objective(lam_g_hat):
+        return w_logn_tauc(lam_g_hat, sg, lam) - w_target
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
@@ -390,8 +417,8 @@ def k2lam_g_logn(k_target, sg, lam, k0=K0, tol=1e-8, maxiter=50):
     lam_g_init = np.array(lam / (1 + np.sqrt(k_target / k0)), dtype=float, copy=True)
 
     # Primary objective function in log-space
-    def objective_log(lam_g):
-        return np.log(logn_tauc(lam_g, sg, lam, k0=k0)) - np.log(k_target)
+    def objective_log(lam_g_hat):
+        return np.log(k_logn(lam_g_hat, sg, lam, k0=k0)) - np.log(k_target)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
@@ -404,8 +431,8 @@ def k2lam_g_logn(k_target, sg, lam, k0=K0, tol=1e-8, maxiter=50):
 
         # Fallback to linear objective to catch NaNs if any persist
         if np.any(np.isnan(lam_g_sol)):
-            def objective_linear(lam_g):
-                return logn_tauc(lam_g, sg, lam, k0=k0) - k_target
+            def objective_linear(lam_g_hat):
+                return logn_tauc(lam_g_hat, sg, lam, k0=k0) - k_target
 
             lam_g_sol2 = newton(
                 func=objective_linear,
@@ -422,16 +449,16 @@ def k2w_logn(k, sg, lam, k0=K0):
     """
     Directly converts k values to w values by solving for the corresponding lam_g.
     """
-    lam_g = k2lam_g_logn(k, sg, lam, k0=k0)
-    return w_logn_tauc(lam_g, sg, lam)
+    lam_g_hat = k2lam_g_logn(k, sg, lam, k0=k0)
+    return w_logn_tauc(lam_g_hat, sg, lam)
 
 
 def w2k_logn(w, sg, lam, k0=K0):
     """
     Directly converts w values to k values by solving for the corresponding lam_g.
     """
-    lam_g = w2lam_g_logn(w, sg, lam)
-    return logn_tauc(lam_g, sg, lam, k0=k0)
+    lam_g_hat = w2lam_g_logn(w, sg, lam)
+    return logn_tauc(lam_g_hat, sg, lam, k0=k0)
 
 
 
@@ -457,10 +484,10 @@ def taucplot_logn(E, Eg_bar, sg, k0=K0):
     """
     E = np.asarray(E, dtype=float)
 
-    lam_g = E2lam(Eg_bar)
+    lam_g_hat = E2lam(Eg_bar)
     lam = E2lam(E)
 
-    k = logn_tauc(lam_g, sg, lam, k0=k0)
+    k = logn_tauc(lam_g_hat, sg, lam, k0=k0)
     alp = 4 * np.pi / (lam) * k
     
     return np.sqrt(alp * E)
