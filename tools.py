@@ -425,13 +425,13 @@ def w_logn(lam_g_hat, sg, lam):
 #     return lam_hat
 
 
-def solver_lam(target, model, max_iter=50):
+def solver_lam(target, model, max_iter=50, z_low=-10.0, z_high=10.0):
     """
     General solver for lam_r_hat using vectorized bisection method.
     """
     # Initialize search bounds in log-space: z = ln(lam_r_hat).
-    z_low = np.full_like(target, -10.0)
-    z_high = np.full_like(target, 10.0)
+    z_low = np.full_like(target, z_low)
+    z_high = np.full_like(target, z_high)
 
     # Helper to evaluate the model given z.
     def evaluate_model(z):
@@ -453,19 +453,18 @@ def solver_lam(target, model, max_iter=50):
 
     # Final solution is the midpoint of the narrowed bounds.
     z_sol = 0.5 * (z_low + z_high)
-    lam_r_hat = np.exp(z_sol)  # lambda / hat_lambda_g
 
-    return lam_r_hat
+    return np.exp(z_sol)  # w.g., lambda / hat_lambda_g
 
 def k2lam_g_logn(k_target, sg, lam, k0=K0):
     """
     Vectorized solver for lam_g_hat from k.
     """
     mask = k_target < k0
-    lam_hat = np.full_like(k_target, np.nan, dtype=float)
+    lam_hat = np.full_like(k_target, np.inf, dtype=float)
 
     if np.any(mask):
-        lam_r_hat = solver_lam(k_target[mask], lambda r: k_logn(1, sg, r, k0=K0))
+        lam_r_hat = solver_lam(k_target[mask], lambda lam_r_hat: k_logn(1, sg, lam_r_hat, k0=k0))
         lam_hat[mask] = lam / lam_r_hat
 
     return lam_hat
@@ -483,13 +482,21 @@ def w2lam_g_logn(w_target, sg, lam):
 
     return lam_hat
 
+def k2sg_logn(k_target, lam_r_hat, k0=K0):
+    """
+    Vectorized solver for lam_g_hat from k.
+    """
+    k = k_target.copy()
+    sg = solver_lam(k, lambda sg: k_logn(1, sg, lam_r_hat, k0=k0), z_low=0)
+    return sg
+
 
 def k2w_logn(k, sg, lam, k0=K0):
     """
     Directly converts k values to w values by solving for the corresponding lam_g.
     """
     lam_g_hat = k2lam_g_logn(k, sg, lam, k0=k0)
-    return w_logn_tauc(lam_g_hat, sg, lam)
+    return w_logn(lam_g_hat, sg, lam)
 
 
 def w2k_logn(w, sg, lam, k0=K0):
@@ -497,7 +504,7 @@ def w2k_logn(w, sg, lam, k0=K0):
     Directly converts w values to k values by solving for the corresponding lam_g.
     """
     lam_g_hat = w2lam_g_logn(w, sg, lam)
-    return logn_tauc(lam_g_hat, sg, lam, k0=k0)
+    return k_logn(lam_g_hat, sg, lam, k0=k0)
 
 
 
