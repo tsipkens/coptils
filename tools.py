@@ -245,39 +245,12 @@ def logn_terms(lam_r_hat, sg):
     zeta1 = (log_lam_r + 1 * s2) / s
     zeta2 = (log_lam_r + 2 * s2) / s
 
-    return zeta0, zeta1, zeta2, m1, lam_r
+    # Caclulate outputs.
+    Phi0 = Phi(zeta0)
+    R1 = Phi(zeta1) / Phi(zeta0)
+    R2 = Phi(zeta2) / Phi(zeta0)
 
-def a(lam_r_hat, sg):
-    # Evaluate zeta values for the given sigma_g
-    zeta0, zeta1, zeta2, m1, lam_r = logn_terms(lam_r_hat, sg)
-    
-    # Evaluate Phi values for each zeta
-    phi_z0 = Phi(zeta0)
-    phi_z1 = Phi(zeta1)
-    phi_z2 = Phi(zeta2)
-    
-    # Compute the Phi ratios
-    phi_r1 = phi_z1 / phi_z0
-    phi_r2 = phi_z2 / phi_z0
-
-    return 1.0 - 2.0 * phi_r1 * lam_r_hat + m1**2 * phi_r2 * (lam_r_hat ** 2)
-
-def o(lam_r_hat, sg):
-    # Evaluate zeta values for the given sigma_g
-    zeta0, zeta1, _, _, lam_r = logn_terms(lam_r_hat, sg)
-    
-    # Evaluate Phi values for each zeta
-    phi_z0 = Phi(zeta0)
-    phi_z1 = Phi(zeta1)
-    
-    # Compute the Phi ratios
-    phi_r1 = phi_z1 / phi_z0
-    
-    # Construct numerator and denominator components
-    numerator = (1.0 - phi_r1 * lam_r_hat) ** 2
-    denominator = a(lam_r_hat, sg)
-    
-    return numerator / denominator
+    return Phi0, R1, R2, m1, lam_r
 
 def logn_tauc(*args, **kwargs):
     return k_logn(*args, **kwargs)
@@ -287,10 +260,10 @@ def k_logn(lam_g_hat, sg, lam, k0=K0):
     Evaluated overdispersed lognormal Tauc model.
     """
     lam_r_hat = lam / lam_g_hat
-    zeta0, _, _, _, _ = logn_terms(lam_r_hat, sg)
+    Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
     # Total combined integral value
-    k = k0 * Phi(zeta0) * a(lam_r_hat, sg)
+    k = k0 * Phi0 * (1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat ** 2))
     k[np.isnan(k)] = 0  # zero values that are sufficiently far in the tail to be effectively zero
     
     return k
@@ -361,83 +334,154 @@ def w_logn(lam_g_hat, sg, lam):
     Evaluates w = -d(ln k) / d(ln lam) for the logn_tauc system.
     """
     lam_r_hat = lam / lam_g_hat
-    zeta0, zeta1, zeta2, m1, lam_r = logn_terms(lam_r_hat, sg)
+    Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
     # Numerator components
-    numerator = 2.0 * lam_r_hat * Phi(zeta1) - \
-                 2.0 * m1**2 * lam_r_hat**2 * Phi(zeta2)
+    numerator = R1 - m1**2 * R2 * lam_r_hat
     
     # Denominator components
-    denominator = Phi(zeta0) * a(lam_r_hat, sg)
+    denominator = 1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat ** 2)
     
     # Return w = - d(ln k) / d(ln lam)
     with np.errstate(divide='ignore', invalid='ignore'):
-        w = numerator / denominator
+        w = 2 * lam_r_hat * numerator / denominator
     w[denominator == 0] = 0
     
     return w
 
 
-import warnings  # used to suppress warnings when one of the solvers fails
-def w2lam_g_logn(w_target, sg, lam, tol=1e-8, maxiter=50):
-    """
-    Vectorized Newton solver using scipy.optimize.newton to find lam_g 
-    given target w values and known lam.
-    """
-    w_target = np.atleast_1d(np.asarray(w_target, dtype=float))
-    lam_g_init = np.array(lam * (2 + w_target) / w_target, dtype=float, copy=True)
+# import warnings  # used to suppress warnings when one of the solvers fails
+# def w2lam_g_logn(w_target, sg, lam, tol=1e-8, maxiter=50):
+#     """
+#     Vectorized Newton solver using scipy.optimize.newton to find lam_g 
+#     given target w values and known lam.
+#     """
+#     w_target = np.atleast_1d(np.asarray(w_target, dtype=float))
+#     lam_g_init = np.array(lam * (2 + w_target) / w_target, dtype=float, copy=True)
 
-    # Objective function: f(lam_g) = w_logn_tauc - w_target = 0
-    def objective(lam_g_hat):
-        return w_logn_tauc(lam_g_hat, sg, lam) - w_target
+#     # Objective function: f(lam_g) = w_logn_tauc - w_target = 0
+#     def objective(lam_g_hat):
+#         return w_logn_tauc(lam_g_hat, sg, lam) - w_target
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        lam_g_sol = newton(
-            func=objective,
-            x0=lam_g_init,
-            tol=tol,
-            maxiter=maxiter
-        )
+#     with warnings.catch_warnings():
+#         warnings.simplefilter("ignore", category=RuntimeWarning)
+#         lam_g_sol = newton(
+#             func=objective,
+#             x0=lam_g_init,
+#             tol=tol,
+#             maxiter=maxiter
+#         )
     
-    return np.maximum(lam_g_sol, 1e-12)
+#     return np.maximum(lam_g_sol, 1e-12)
 
 
-def k2lam_g_logn(k_target, sg, lam, k0=K0, tol=1e-8, maxiter=50):
+# def solver_lam(target, model, max_iter=50):
+
+#     # Initialize search bounds in log-space: z = ln(lambda / hat_lambda_g)
+#     z_low = np.full_like(target, -10.0)
+#     z_high = np.full_like(target, 10.0)
+
+#     # Helper to evaluate the model given z
+#     def evaluate_model(z):
+#         return model(np.exp(z))
+
+#     print(evaluate_model(z_low) - target)
+
+#     # Compute initial residuals at the lower bound
+#     f_low = evaluate_model(z_low) - target
+
+#     # Vectorized Bisection Loop
+#     for _ in range(max_iter):
+#         z_mid = 0.5 * (z_low + z_high)
+#         f_mid = evaluate_model(z_mid) - target
+
+#     # Check signs to determine which half-interval to keep for each element
+#     same_sign = np.sign(f_mid) == np.sign(f_low)
+
+#     z_low = np.where(same_sign, z_mid, z_low)
+#     f_low = np.where(same_sign, f_mid, f_low)
+#     z_high = np.where(same_sign, z_high, z_mid)
+
+#     # Final solution is the midpoint of the narrowed bounds
+#     z_sol = 0.5 * (z_low + z_high)
+#     lam_r_hat = np.exp(z_sol)  # lambda / hat_lambda_g
+
+#     return lam_r_hat
+
+# def k2lam_g_logn(k_target, sg, lam, k0=K0):
+#     # Ensure input is a numpy array
+#     k = k_target[k_target < k0] 
+
+#     # Apply solver.
+#     lam_r_hat = solver_lam(k, lambda lam_r_hat: k_logn(1, sg, lam_r_hat))
+
+#     lam_hat = lam / lam_r_hat
+
+#     # nan values outside of range
+#     tmp = lam_hat
+#     lam_hat = np.nan * np.ones_like(k_target)
+#     lam_hat[k_target < k0] = tmp
+
+#     return lam_hat
+
+
+def solver_lam(target, model, max_iter=50):
     """
-    Vectorized Newton solver using scipy.optimize.newton to find lam_g 
-    given target k values and known lam.
+    General solver for lam_r_hat using vectorized bisection method.
     """
-    k_target = np.atleast_1d(np.asarray(k_target, dtype=float))
-    lam_g_init = np.array(lam / (1 + np.sqrt(k_target / k0)), dtype=float, copy=True)
+    # Initialize search bounds in log-space: z = ln(lam_r_hat).
+    z_low = np.full_like(target, -10.0)
+    z_high = np.full_like(target, 10.0)
 
-    # Primary objective function in log-space
-    def objective_log(lam_g_hat):
-        return np.log(k_logn(lam_g_hat, sg, lam, k0=k0)) - np.log(k_target)
+    # Helper to evaluate the model given z.
+    def evaluate_model(z):
+        return model(np.exp(z))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        lam_g_sol = newton(
-            func=objective_log,
-            x0=lam_g_init,
-            tol=tol,
-            maxiter=maxiter
-        )
+    # Compute initial residuals at the lower bound.
+    f_low = evaluate_model(z_low) - target
 
-        # Fallback to linear objective to catch NaNs if any persist
-        if np.any(np.isnan(lam_g_sol)):
-            def objective_linear(lam_g_hat):
-                return logn_tauc(lam_g_hat, sg, lam, k0=k0) - k_target
+    # Vectorized bisection loop.
+    for _ in range(max_iter):
+        z_mid = 0.5 * (z_low + z_high)
+        f_mid = evaluate_model(z_mid) - target
 
-            lam_g_sol2 = newton(
-                func=objective_linear,
-                x0=lam_g_init,
-                tol=tol,
-                maxiter=maxiter
-            )
-            lam_g_sol = np.where(np.isnan(lam_g_sol), lam_g_sol2, lam_g_sol)
+        # Check signs to determine which half-interval to keep for each element.
+        same_sign = np.sign(f_mid) == np.sign(f_low)
+        z_low = np.where(same_sign, z_mid, z_low)
+        f_low = np.where(same_sign, f_mid, f_low)
+        z_high = np.where(same_sign, z_high, z_mid)
 
-    return np.maximum(lam_g_sol, 1e-12)
+    # Final solution is the midpoint of the narrowed bounds.
+    z_sol = 0.5 * (z_low + z_high)
+    lam_r_hat = np.exp(z_sol)  # lambda / hat_lambda_g
+
+    return lam_r_hat
+
+def k2lam_g_logn(k_target, sg, lam, k0=K0):
+    """
+    Vectorized solver for lam_g_hat from k.
+    """
+    mask = k_target < k0
+    lam_hat = np.full_like(k_target, np.nan, dtype=float)
+
+    if np.any(mask):
+        lam_r_hat = solver_lam(k_target[mask], lambda r: k_logn(1, sg, r, k0=K0))
+        lam_hat[mask] = lam / lam_r_hat
+
+    return lam_hat
+
+def w2lam_g_logn(w_target, sg, lam):
+    """
+    Vectorized solver for lam_g_hat from w.
+    """
+    w = w_target.copy()
+    model = lambda lam_r_hat: w_logn(1, sg, lam_r_hat)
+
+    lam_r_hat = solver_lam(w, model)
+
+    lam_hat = lam / lam_r_hat
+
+    return lam_hat
 
 
 def k2w_logn(k, sg, lam, k0=K0):
