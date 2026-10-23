@@ -291,6 +291,7 @@ def k_logn(lam_g_hat, sg, lam, k0=K0):
 
     # Total combined integral value
     k = k0 * Phi(zeta0) * a(lam_r_hat, sg)
+    k[np.isnan(k)] = 0  # zero values that are sufficiently far in the tail to be effectively zero
     
     return k
 
@@ -363,14 +364,8 @@ def w_logn(lam_g_hat, sg, lam):
     zeta0, zeta1, zeta2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
     # Numerator components
-    numerator1 = 2.0 * lam_r_hat * Phi(zeta1) - \
+    numerator = 2.0 * lam_r_hat * Phi(zeta1) - \
                  2.0 * m1**2 * lam_r_hat**2 * Phi(zeta2)
-                 
-    numerator2 = (1.0 / np.log(sg)) * (phi(zeta0) - \
-                                       2.0 * m1 * phi(zeta1) * lam_r + \
-                                       m1**4 * phi(zeta2) * lam_r**2)
-    
-    numerator = numerator1 + numerator2
     
     # Denominator components
     denominator = Phi(zeta0) * a(lam_r_hat, sg)
