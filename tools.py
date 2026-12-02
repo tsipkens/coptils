@@ -367,15 +367,12 @@ def k2w_logn(k, sg, lam, k0=K0):
     lam_g_hat = k2lam_g_logn(k, sg, lam, k0=k0)
     return w_logn(lam_g_hat, sg, lam)
 
-
 def w2k_logn(w, sg, lam, k0=K0):
     """
     Directly converts w values to k values by solving for the corresponding lam_g.
     """
     lam_g_hat = w2lam_g_logn(w, sg, lam)
     return k_logn(lam_g_hat, sg, lam, k0=k0)
-
-
 
 def taucplot_logn(E, Eg_bar, sg, k0=K0):
     """
@@ -408,23 +405,149 @@ def taucplot_logn(E, Eg_bar, sg, k0=K0):
     return np.sqrt(alp * E)
 
 
-# def k2w_logn_tauc(k, sg, k0=K0):
-#     """Inverts the w_logn_tauc function to solve for w given k."""
+# ==== PROBIT CUTOFF ===========================
+def probit_sigmoid(lam_g, lam_tr=400, alpha=5):
+    """Underlying probit weight S(lam_g) = Φ_cdf[alpha * ln(lam_g / lam_tr)]."""
+    return Phi(-alpha * np.log(lam_g / lam_tr))
 
-#     (lam_g, sg, lam, k0=K0)
+def Phi2(h, k, rho):
+    """
+    Upper-tail bivariate standard normal cdf, P(X >= h, Y >= k) for Corr(X, Y) = rho.
+    Evaluated via Owen's T-function for full NumPy broadcasting and tail accuracy.
+    Note: Phi2(h, k, rho) = Φ_2(-h, -k; rho) in standard lower-tail notation.
+    """
+    h, k, rho = np.broadcast_arrays(np.asarray(h, dtype=float),
+                                    np.asarray(k, dtype=float),
+                                    np.asarray(rho, dtype=float))
 
-#     def objective(w, lam_g, sg, lam, target_k):
-#         return logn_tauc(lam_g, sg, lam, k0=K0) - target_k
-    
-#     # Initial guess.
-#     w0 = 1.0
+    # Handle degenerate limits cleanly
+    with np.errstate(divide='ignore', invalid='ignore'):
+        denom = np.sqrt(1.0 - rho**2)
+        ah = (k - rho * h) / (h * denom)
+        ak = (h - rho * k) / (k * denom)
 
-#     # Solve for w.
-#     w = newton(objective, w0, args=(lam_g, sg, lam, k), tol=1e-6, maxiter=100)
+    # Quadrant sign correction for Owen's T identity
+    delta = np.where((h * k > 0) | ((h * k == 0) & ((h + k) >= 0)), 0.0, 0.5)
 
-#     return w
+    # At h == 0 or k == 0, T(0, inf) = 1/4, so the T term vanishes cleanly
+    Th = np.where(h == 0.0, 0.0, owens_t(h, ah))
+    Tk = np.where(k == 0.0, 0.0, owens_t(k, ak))
+
+    res = 0.5 * (Phi(h) + Phi(k)) - Th - Tk - delta
+
+    # Enforce exact boundary limits for +/- inf inputs
+    res = np.where(np.isposinf(h) | np.isposinf(k), 0.0, res)
+    res = np.where(np.isneginf(h), Phi(k), res)
+    res = np.where(np.isneginf(k), Phi(h), res)
+    return np.clip(res, 0.0, 1.0)
+
+def logn_probit_terms(lam_r_hat, lam_tr_r_hat, sg, alpha):
+    """
+    Compute bivariate normal terms and moment ratios for the probit-weighted
+    overdispersed lognormal Tauc model.
+    """
+    # Handle GSD.
+    s = np.log(sg)
+    s2 = s**2
+
+    # Term related to negative moment.
+    m1 = np.exp(0.5 * s2)
+
+    # Get geometric-mean-normalized wavelengths.
+    lam_r = lam_r_hat / m1
+    lam_tr_r = lam_tr_r_hat / m1
+
+    # Probit slope in standardized z-space and bivariate correlation.
+    m = alpha * s
+    norm_factor = np.sqrt(1.0 + m**2)
+    rho = m / norm_factor
+
+    # Form intermediate arguments (z-scores for lower bound and probit threshold).
+    with np.errstate(divide='ignore', invalid='ignore'):
+        log_lam_r = np.log(lam_r)
+        log_lam_tr_r = np.log(lam_tr_r)
+
+    zeta0 = log_lam_r / s
+    zeta1 = (log_lam_r + 1.0 * s2) / s
+    zeta2 = (log_lam_r + 2.0 * s2) / s
+
+    eta0 = (alpha * log_lam_tr_r) / norm_factor
+    eta1 = (alpha * (log_lam_tr_r + 1.0 * s2)) / norm_factor
+    eta2 = (alpha * (log_lam_tr_r + 2.0 * s2)) / norm_factor
+
+    # Calculate bivariate outputs (upper-tail Phi2(zeta, eta, rho) == Φ_2(-zeta, -eta; rho)).
+    Phi0 = Phi2(zeta0, eta0, rho)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        R1 = Phi2(zeta1, eta1, rho) / Phi0
+        R2 = Phi2(zeta2, eta2, rho) / Phi0
+
+    return Phi0, R1, R2, m1, lam_r
+
+def logn_probit_tauc(*args, **kwargs):
+    return k_logn_probit(*args, **kwargs)
+
+def k_logn_probit(lam_g_hat, sg, lam, lam_tr=400, alpha=5, k0=K0):
+    """
+    Evaluated overdispersed lognormal Tauc model with a probit sigmoid
+    cutoff centered at lam_tr with steepness alpha in ln(lam_g).
+    """
+    lam_r_hat = lam / lam_g_hat
+    lam_tr_r_hat = lam_tr / lam_g_hat
+    Phi0, R1, R2, m1, lam_r = logn_probit_terms(lam_r_hat, lam_tr_r_hat, sg, alpha)
+
+    # Total combined integral value (identical algebraic structure to k_logn)
+    k = k0 * Phi0 * (1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat**2))
+    k = np.where(np.isnan(k), 0.0, k)  # zero values sufficiently far in the tail
+
+    return k
+
+def _dPhi2_dlnlam(zeta, eta, s, rho):
+    """Derivative of upper-tail Phi2(zeta, eta, rho) with respect to ln(lam)."""
+    cond_scale = np.sqrt(1.0 - rho**2)
+    return -(phi(zeta) / s) * Phi((eta - rho * zeta) / cond_scale)
+
+def w_logn_probit(lam_g_hat, sg, lam, lam_tr=400, alpha=5):
+    """Evaluate w = -d(ln k)/d(ln lam) for the probit-weighted lognormal Tauc model."""
+    s = np.log(sg)
+    s2 = s**2
+    m1 = np.exp(0.5 * s2)
+    m = alpha * s
+    norm_factor = np.sqrt(1.0 + m**2)
+    rho = m / norm_factor
+
+    x = lam / lam_g_hat
+    lam_r = x / m1
+    lam_tr_r = (lam_tr / lam_g_hat) / m1
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        log_lam_r = np.log(lam_r)
+        log_lam_tr_r = np.log(lam_tr_r)
+
+    zeta0 = log_lam_r / s
+    zeta1 = (log_lam_r + s2) / s
+    zeta2 = (log_lam_r + 2.0 * s2) / s
+
+    eta0 = (alpha * log_lam_tr_r) / norm_factor
+    eta1 = (alpha * (log_lam_tr_r + s2)) / norm_factor
+    eta2 = (alpha * (log_lam_tr_r + 2.0 * s2)) / norm_factor
+
+    P0 = Phi2(zeta0, eta0, rho)
+    P1 = Phi2(zeta1, eta1, rho)
+    P2 = Phi2(zeta2, eta2, rho)
+
+    dP0 = _dPhi2_dlnlam(zeta0, eta0, s, rho)
+    dP1 = _dPhi2_dlnlam(zeta1, eta1, s, rho)
+    dP2 = _dPhi2_dlnlam(zeta2, eta2, s, rho)
+
+    F = P0 - 2.0 * x * P1 + (m1**2) * (x**2) * P2
+    dF = dP0 - 2.0 * x * (P1 + dP1) + (m1**2) * (x**2) * (2.0 * P2 + dP2)
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        w = -dF / F
+    return np.where(np.isnan(w), 0.0, w)
 
 
+# ==== MIXTURES ===========================
 def k_mix(lam_g, f_brC, lam, k0=K0):
     return k0 * (1 - f_brC + f_brC * (1 - lam / lam_g)**2)
 
