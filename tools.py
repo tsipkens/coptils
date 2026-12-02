@@ -1,8 +1,7 @@
 
 import numpy as np
 from scipy.optimize import brentq, newton, minimize_scalar
-from scipy.special import erf, erfc
-from scipy.special import gammaincc, gamma
+from scipy.special import erf, erfc, owens_t, gammaincc, gamma
 from scipy.stats import norm
 
 try:
@@ -177,7 +176,7 @@ def tauc_urbach(lam, k0, lam_g, lam_u, lam_c=None):
     return k, lam_c
 
 def w_tauc(lam, lam_g):
-    return -2 * lam / (lam_g - lam)
+    return 2 * lam / (lam_g - lam)
 
 def tauc_k_w(w, k0=K0):
     return k0 * (2 / (w + 2)) ** 2
@@ -268,63 +267,9 @@ def k_logn(lam_g_hat, sg, lam, k0=K0):
     
     return k
 
-# def logn_tauc_with_a(lam_g, sg, lam, k0=K0, a=0):
-#     """
-#     Computes the analytical solution for the integral:
-#         I = int_{l}^{infty} (1 - l/x)^2 * (1 - a/x) * NormalPDF(ln x, ln mu, ln sg) d(ln x)
-
-#     a == -200*0.8 accounts for density drop where rho/1.8 = 1 - a / (1.8 * lam_g).
-#     """
-#     mu = lam_g
-#     l = lam
-#     ln_mu = np.log(mu)
-#     ln_sg = np.log(sg)
-#     ln_ratio = np.log(mu / l)
-
-#     # Shifted log-normal moments: M_k = mu^k * exp(0.5 * k^2 * ln^2(sg))
-#     M_neg1 = (1.0 / mu) * np.exp(0.5 * (ln_sg**2))
-#     M_neg2 = (1.0 / (mu**2)) * np.exp(2.0 * (ln_sg**2))
-#     M_neg3 = (1.0 / (mu**3)) * np.exp(4.5 * (ln_sg**2))
-
-#     # Standard Normal CDF terms: Phi((ln(mu/l) + k*ln^2(sg)) / ln(sg))
-#     phi_0    = norm.cdf(ln_ratio / ln_sg)
-#     phi_neg1 = norm.cdf((ln_ratio - (ln_sg**2)) / ln_sg)
-#     phi_neg2 = norm.cdf((ln_ratio - 2.0 * (ln_sg**2)) / ln_sg)
-#     phi_neg3 = norm.cdf((ln_ratio - 3.0 * (ln_sg**2)) / ln_sg)
-
-#     # Polynomial expansion components
-#     term0    = 1.0 * phi_0
-#     term_neg1 = -(a + 2.0 * l) * M_neg1 * phi_neg1
-#     term_neg2 = l * (2.0 * a + l) * M_neg2 * phi_neg2
-#     term_neg3 = -a * (l**2) * M_neg3 * phi_neg3
-
-#     return k0 * (term0 + term_neg1 + term_neg2 + term_neg3)
-
-
 def mie_mac_logn_tauc(lam_g_hat, sg, lam, d, n=N, rho=RHOM, k0=K0):
     k = k_logn(lam_g_hat, sg, lam, k0=k0)
     return mie_mac(lam, d=d, k=k, n=n, rho=rho)
-
-# def w_logn_tauc(lam_g, sg, lam):
-#     """
-#     Evaluates d(ln k) / d(ln lam) for the logn_tauc system.
-#     """
-#     lam_r = lam / lam_g
-#     zeta0, zeta1, zeta2, m1 = logn_terms(lam_r, sg)
-
-#     # Numerator components
-#     numerator = -m1 * lam_r * Phi(zeta1) + \
-#         m1**4 * lam_r**2 * Phi(zeta2)
-    
-#     # Denominator components
-#     denominator = Phi(zeta0) + \
-#         -2 * m1 * lam_r * Phi(zeta1) + \
-#         m1**4 * lam_r**2 * Phi(zeta2)
-    
-#     # Combine
-#     w = -2.0 * (numerator / denominator)
-    
-#     return w
 
 def w_logn_tauc(*args, **kwargs):
     return w_logn(*args, **kwargs)
@@ -348,82 +293,6 @@ def w_logn(lam_g_hat, sg, lam):
     w[denominator == 0] = 0
     
     return w
-
-
-# import warnings  # used to suppress warnings when one of the solvers fails
-# def w2lam_g_logn(w_target, sg, lam, tol=1e-8, maxiter=50):
-#     """
-#     Vectorized Newton solver using scipy.optimize.newton to find lam_g 
-#     given target w values and known lam.
-#     """
-#     w_target = np.atleast_1d(np.asarray(w_target, dtype=float))
-#     lam_g_init = np.array(lam * (2 + w_target) / w_target, dtype=float, copy=True)
-
-#     # Objective function: f(lam_g) = w_logn_tauc - w_target = 0
-#     def objective(lam_g_hat):
-#         return w_logn_tauc(lam_g_hat, sg, lam) - w_target
-
-#     with warnings.catch_warnings():
-#         warnings.simplefilter("ignore", category=RuntimeWarning)
-#         lam_g_sol = newton(
-#             func=objective,
-#             x0=lam_g_init,
-#             tol=tol,
-#             maxiter=maxiter
-#         )
-    
-#     return np.maximum(lam_g_sol, 1e-12)
-
-
-# def solver_lam(target, model, max_iter=50):
-
-#     # Initialize search bounds in log-space: z = ln(lambda / hat_lambda_g)
-#     z_low = np.full_like(target, -10.0)
-#     z_high = np.full_like(target, 10.0)
-
-#     # Helper to evaluate the model given z
-#     def evaluate_model(z):
-#         return model(np.exp(z))
-
-#     print(evaluate_model(z_low) - target)
-
-#     # Compute initial residuals at the lower bound
-#     f_low = evaluate_model(z_low) - target
-
-#     # Vectorized Bisection Loop
-#     for _ in range(max_iter):
-#         z_mid = 0.5 * (z_low + z_high)
-#         f_mid = evaluate_model(z_mid) - target
-
-#     # Check signs to determine which half-interval to keep for each element
-#     same_sign = np.sign(f_mid) == np.sign(f_low)
-
-#     z_low = np.where(same_sign, z_mid, z_low)
-#     f_low = np.where(same_sign, f_mid, f_low)
-#     z_high = np.where(same_sign, z_high, z_mid)
-
-#     # Final solution is the midpoint of the narrowed bounds
-#     z_sol = 0.5 * (z_low + z_high)
-#     lam_r_hat = np.exp(z_sol)  # lambda / hat_lambda_g
-
-#     return lam_r_hat
-
-# def k2lam_g_logn(k_target, sg, lam, k0=K0):
-#     # Ensure input is a numpy array
-#     k = k_target[k_target < k0] 
-
-#     # Apply solver.
-#     lam_r_hat = solver_lam(k, lambda lam_r_hat: k_logn(1, sg, lam_r_hat))
-
-#     lam_hat = lam / lam_r_hat
-
-#     # nan values outside of range
-#     tmp = lam_hat
-#     lam_hat = np.nan * np.ones_like(k_target)
-#     lam_hat[k_target < k0] = tmp
-
-#     return lam_hat
-
 
 def solver_lam(target, model, max_iter=50, z_low=-10.0, z_high=10.0):
     """
@@ -554,6 +423,57 @@ def taucplot_logn(E, Eg_bar, sg, k0=K0):
 #     w = newton(objective, w0, args=(lam_g, sg, lam, k), tol=1e-6, maxiter=100)
 
 #     return w
+
+
+def k_mix(lam_g, f_brC, lam, k0=K0):
+    return k0 * (1 - f_brC + f_brC * (1 - lam / lam_g)**2)
+
+def k2w_mix(k, f_brC, k0=K0):
+    K = k / k0
+    term = K - 1.0 + f_brC
+    term = np.maximum(term, 0.0)  # Guard against negative values
+
+    w = (2.0 / K) * (np.sqrt(f_brC * term) - term)
+    return w
+
+def w2k_mix(w, f_brC, k0=K0, branch="plus"):
+    w_plus_2 = w + 2.0
+
+    discriminant = f_brC * (f_brC - w * w_plus_2 * (1.0 - f_brC))
+    discriminant = np.maximum(discriminant, 0.0)
+
+    sqrt_disc = np.sqrt(discriminant) if branch == "plus" else -np.sqrt(discriminant)
+
+    numerator = (w_plus_2 * (1.0 - f_brC)) + f_brC + sqrt_disc
+    K = 2.0 * numerator / (w_plus_2**2)
+
+    return k0 * K
+
+def k2lam_g_mix(k, f_brC, lam, k0=K0):
+    """Compute critical wavelength (lambda_g) from absorption coefficient (k_lambda)."""
+    K = k / k0
+    term = (K - 1.0 + f_brC) / f_brC
+    term = np.maximum(term, 0.0)  # Guard against negative values
+
+    # lambda_g = lambda / (1 - sqrt(...))
+    denom = 1.0 - np.sqrt(term)
+    return lam / denom
+
+def w2lam_g_mix(w, f_brC, lam, branch="plus"):
+    w_plus_2 = w + 2.0
+    w_plus_1 = w + 1.0
+
+    discriminant = (w_plus_1 ** 2) - (w * w_plus_2 / f_brC)
+    discriminant = np.maximum(discriminant, 0.0)
+
+    if branch == "plus":
+        sqrt_disc = np.sqrt(discriminant)
+    else:
+        sqrt_disc = -np.sqrt(discriminant)
+
+    denom = w_plus_1 + sqrt_disc
+    return lam * w_plus_2 / denom
+
 
 
 def weibull_params(median, gsd):
