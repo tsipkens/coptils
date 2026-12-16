@@ -1,5 +1,6 @@
-
 import numpy as np
+import matplotlib.pyplot as plt
+
 from scipy.optimize import brentq, newton, minimize_scalar
 from scipy.special import erf, erfc, owens_t, gammaincc, gamma
 from scipy.stats import norm
@@ -254,10 +255,13 @@ def logn_terms(lam_r_hat, sg):
 def logn_tauc(*args, **kwargs):
     return k_logn(*args, **kwargs)
 
-def k_logn(lam_g_hat, sg, lam, k0=K0):
+def k_logn(lam_g_hat, sg=None, lam=LAM, k0=K0):
     """
     Evaluated overdispersed lognormal Tauc model.
     """
+    if sg is None:
+        sg = 1.25 * (lam_g_hat / 550) ** (-1/4)
+
     lam_r_hat = lam / lam_g_hat
     Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
@@ -274,10 +278,13 @@ def mie_mac_logn_tauc(lam_g_hat, sg, lam, d, n=N, rho=RHOM, k0=K0):
 def w_logn_tauc(*args, **kwargs):
     return w_logn(*args, **kwargs)
 
-def w_logn(lam_g_hat, sg, lam):
+def w_logn(lam_g_hat, sg=None, lam=LAM):
     """
     Evaluates w = -d(ln k) / d(ln lam) for the logn_tauc system.
     """
+    if sg is None:
+        sg = 1.25 * (lam_g_hat / 550) ** (-1/4)
+        
     lam_r_hat = lam / lam_g_hat
     Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
@@ -328,13 +335,18 @@ def solver_lam(target, model, max_iter=50, z_low=-10.0, z_high=10.0):
 def k2lam_g_logn(k_target, sg, lam, k0=K0):
     """
     Vectorized solver for lam_g_hat from k.
+    Accepts arrays of any shape; k_target, sg and lam are broadcast together.
     """
+    k_target, sg, lam = np.broadcast_arrays(np.asarray(k_target, dtype=float),
+                                            np.asarray(sg, dtype=float),
+                                            np.asarray(lam, dtype=float))
     mask = k_target < k0
-    lam_hat = np.full_like(k_target, np.inf, dtype=float)
+    lam_hat = np.full(k_target.shape, np.inf, dtype=float)
 
     if np.any(mask):
-        lam_r_hat = solver_lam(k_target[mask], lambda lam_r_hat: k_logn(1, sg, lam_r_hat, k0=k0))
-        lam_hat[mask] = lam / lam_r_hat
+        sg_m = sg[mask]
+        lam_r_hat = solver_lam(k_target[mask], lambda lam_r_hat: k_logn(1, sg_m, lam_r_hat, k0=k0))
+        lam_hat[mask] = lam[mask] / lam_r_hat
 
     return lam_hat
 
@@ -403,6 +415,65 @@ def taucplot_logn(E, Eg_bar, sg, k0=K0):
     alp = 4 * np.pi / (lam) * k
     
     return np.sqrt(alp * E)
+
+def kw2lamg_sg_logn(k, w, lam, k0=K0, sg_low=1.0 + 1e-6, sg_high=20.0,
+                     max_iter=60, tol=1e-10):
+    """
+    Solve k = k_logn(lam_g_hat, sg, lam) and w = w_logn(lam_g_hat, sg, lam)
+    for (lam_g_hat, sg).
+
+    k, w and lam may be scalars or arrays of any shape (e.g. 2-d meshgrids);
+    they are broadcast together and the outputs have the broadcast shape.
+
+    No closed form exists (Gaussian tail integrals), so use a nested solve:
+      inner: for a trial sg, lam_g_hat(sg) is fixed by k (k2lam_g_logn)
+      outer: bisection on log(sg) so that w_logn(lam_g_hat(sg), sg) = w
+    At fixed k, w decreases monotonically with sg, so the root is unique.
+
+    Only entries that can have a solution are carried through the iterations,
+    so cost scales with the number of valid points.
+
+    Returns (lam_g_hat, sg); NaN where (k, w) lies outside the model's range.
+    """
+    k, w, lam = np.broadcast_arrays(*(np.atleast_1d(np.asarray(x, dtype=float))
+                                      for x in (k, w, lam)))
+    shape = k.shape
+    k, w, lam = k.ravel(), w.ravel(), lam.ravel()
+
+    lam_g = np.full(k.shape, np.nan)
+    sg = np.full(k.shape, np.nan)
+
+    def w_of_sg(k_, lam_, sg_):
+        return w_logn(k2lam_g_logn(k_, sg_, lam_, k0=k0), sg_, lam_)
+
+    # Entries with a possible solution.
+    idx = np.flatnonzero(np.isfinite(k) & np.isfinite(w) & (k > 0) & (k < k0))
+    if idx.size:
+        kv, wv, lv = k[idx], w[idx], lam[idx]
+
+        # Keep entries whose target w is bracketed by the sg bounds (w decreasing in sg).
+        w_lo = w_of_sg(kv, lv, np.full(kv.shape, sg_low))
+        w_hi = w_of_sg(kv, lv, np.full(kv.shape, sg_high))
+        keep = (w_lo >= wv) & (w_hi <= wv)
+        idx, kv, wv, lv = idx[keep], kv[keep], wv[keep], lv[keep]
+
+    if idx.size:
+        # Bisection in log(sg) for numerical uniformity.
+        lo = np.full(kv.shape, np.log(sg_low))
+        hi = np.full(kv.shape, np.log(sg_high))
+        for _ in range(max_iter):
+            mid = 0.5 * (lo + hi)
+            too_high = w_of_sg(kv, lv, np.exp(mid)) > wv  # w too large -> need larger sg
+            lo = np.where(too_high, mid, lo)
+            hi = np.where(too_high, hi, mid)
+            if np.all(hi - lo < tol):
+                break
+
+        sg_v = np.exp(0.5 * (lo + hi))
+        sg[idx] = sg_v
+        lam_g[idx] = k2lam_g_logn(kv, sg_v, lv, k0=k0)
+
+    return lam_g.reshape(shape), sg.reshape(shape)
 
 
 # ==== PROBIT CUTOFF ===========================
@@ -712,6 +783,41 @@ def get_nanochar_rho(T):
     rho_kg_m3 = a0 + (a1 - a0) * (0.5 + 0.5 * erf(b * T - c))
 
     return rho_kg_m3
+
+
+
+
+def add_saleh_boxes(as_mac_aae=False, colors="bright", w_offset=0, alpha=0.8):
+    """Add Saleh (2020) boxes to the current plot."""
+
+    names = ['VW', 'W', 'M', 'S']
+    if colors == "bright":
+        colors = ['#F6B18B', '#E03143', '#6E1F57', '#03051A']
+    else:  # Saleh colors
+        colors = ['#FBF4B7', '#F5C174', '#EE9817', '#975D07']
+    
+    box_edges = np.array([[1e-4, 9], [1e-3, 6], [1e-2, 4], [1e-1, 1.5], [10**(-0.5), 0.5]])
+    box_edges[:, 1] = box_edges[:, 1] + w_offset  # add offset, e.g., +2 for some plots
+
+    if as_mac_aae:  # then convert boxes to MAC and AAE
+        box_edges[:,1] = box_edges[:,1] + 1  # w to AAE
+        box_edges[:,0] = tools.k2mac(box_edges[:,0], lam=550, h=1., n=1.6, rho=1200)  # k to MAC, rho=1200 ~ MAC in Saleh table
+        box_edges[:,0] = box_edges[:,0] * (550/lam) ** box_edges[:,1]  # switch wavelengths 550 -> lam
+
+    import matplotlib.patches as patches
+    for ii, edge in enumerate(box_edges):
+        if ii == len(box_edges)-1: continue
+        if ii == 1: edge[1] = edge[1] + 1
+        square = patches.Rectangle(
+            (edge[0], edge[1]),
+            width=box_edges[ii+1][0]-edge[0], # equal width and height make it a square
+            height=box_edges[ii+1][1]-edge[1], 
+            facecolor=colors[ii],
+            alpha=alpha,
+            zorder=0,  # place behind data
+            label=f'{names[ii]}-BrC'
+        )
+        plt.gca().add_patch(square)
 
 
 # --------------------- COLORMAP FUNCTIONS ----------------------
