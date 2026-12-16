@@ -3,7 +3,7 @@ data_local/
 out/
 pymiediff/
 main*.py
-!main_k_w*.py
+# !main_k_w*.py
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
