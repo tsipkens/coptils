@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coptils"
+version = "1.0.0"
+description = "Carbon optical property utilities: k, w, E(m), MAC, AAE conversions and Tauc-type band-gap models."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Timothy Sipkens" }]
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "matplotlib"]
+
+[project.optional-dependencies]
+mie = ["PyMieScatt"]
+
+[project.urls]
+Repository = "https://github.com/tsipkens/coptils"
+
+[tool.setuptools]
+packages = ["coptils"]
