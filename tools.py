@@ -1,263 +1,235 @@
+"""
+Optical property tools for light-absorbing carbonaceous aerosols.
+
+Conversions between the imaginary refractive index (k), its spectral
+dependence (w = -d ln k / d ln lam), the absorption function E(m),
+the mass absorption cross-section (MAC), and the absorption Angstrom
+exponent (AAE), together with Tauc-type band-gap models (standard,
+Urbach-tailed, lognormally dispersed, and BrC/BC mixtures).
+
+Units: wavelengths in nm, densities in kg/m3, MAC in m2/g, energies in eV.
+"""
+
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.patches as patches
 
-from scipy.optimize import brentq, newton, minimize_scalar
-from scipy.special import erf, erfc, owens_t, gammaincc, gamma
-from scipy.stats import norm
+from scipy.optimize import newton, minimize_scalar
+from scipy.special import erfc
 
 try:
-    import PyMieScatt as ps
-except:
-    print('PyMieScatt could not be loaded!')
-
-h = 6.62607015e-34
-c = 2.99792458e8
-e = 1.602176634e-19
-HBARC = h * c / (2*np.pi) / e * 1e2  # Planck's constant * speed of light in [eV cm]
-
-RHOM = 1800
-LAM = 550
-N = 1.6
-H = 1.1  # MAC/absorption RGD-FA correction
-# NOTE: K0 is defined below after mac2k based on a MAC = 8. 
+    import PyMieScatt as ps  # optional, only needed for the mie_* functions
+except ImportError:
+    ps = None
 
 
+# ==== CONSTANTS ================================================
+h = 6.62607015e-34  # Planck's constant [J s]
+c = 2.99792458e8    # speed of light [m/s]
+e = 1.602176634e-19  # elementary charge [C]
+HBARC = h * c / (2*np.pi) / e * 1e2  # reduced Planck's constant * speed of light [eV cm]
+
+RHOM = 1800  # default material density [kg/m3]
+LAM = 550    # default wavelength [nm]
+N = 1.6      # default real refractive index
+H = 1.1      # MAC/absorption RGD-FA correction
+# NOTE: K0 is defined below (after mac2k) from a MAC of 8 m2/g.
+
+
+# ==== UNIT CONVERSIONS =========================================
 def lam2E(lam):
-    """
-    Convert wavelength in nm to energy in eV.
-    """
+    """Convert wavelength [nm] to photon energy [eV]."""
     return h * c / e / (lam * 1e-9)
 
 def E2lam(E):
-    """
-    Convert energy in eV to wavelength in nm.
-    """
+    """Convert photon energy [eV] to wavelength [nm]."""
     return 1e9 * h * c / e / E
 
 
+# ==== ABSORPTION FUNCTION, E(m) ================================
+def zeta(n, k):
+    """Ratio E(m) / (2/3 k), i.e., the local-field factor of the absorption function."""
+    return 9 * n / ((n**2 - k**2 + 2)**2 + 4 * n**2 * k**2)
+
+def zeta_prime(n, k):
+    """Logarithmic derivative of zeta with respect to k."""
+    return -(4 * k**2 * (-2 + k**2 + n**2)) / (k**4 + 2 * k**2 * (-2 + n**2) + (2 + n**2)**2)
+
+def Em(n, k):
+    """Absorption function E(m) from the complex refractive index m = n + ik."""
+    return k * zeta(n, k) * (2/3)
+
+def k2Em(k, n=N):
+    """Absorption function E(m) from k (argument-order bridge to Em)."""
+    return Em(n, k)
+
+def Em2k(Em_vec, n=N):
+    """
+    Invert E(m) for k at fixed n (vectorized Newton solve).
+    Returns NaN where E(m) exceeds its maximum for the given n.
+    """
+    Em_vec = np.atleast_1d(Em_vec)
+
+    def objective(k, n, target_Em):
+        return Em(n, k) - target_Em
+
+    # Only values below the peak of E(m) are solved (lower branch).
+    kmax = minimize_scalar(lambda x: -Em(n, x))['x']
+    Em_split = Em(n, kmax)
+    mask = Em_vec < Em_split
+
+    x0 = np.full_like(Em_vec[mask], Em_split / 3, dtype=float)
+
+    x1 = np.nan * np.ones_like(Em_vec)
+    if np.any(mask):
+        x1[mask] = newton(objective, x0, args=(n, Em_vec[mask]), tol=1e-6, maxiter=100)
+
+    return x1
+
+
+# ==== MAC, AAE, AND RELATED CONVERSIONS ========================
+def mac2Em(mac, lam=LAM, rho=RHOM, h=H):
+    """E(m) from MAC [m2/g] under Rayleigh (RDG-FA) theory."""
+    return rho * lam / (6 * np.pi * h) * mac * 1e-6
+
+def Em2mac(Em, lam=LAM, rho=RHOM, h=H):
+    """MAC [m2/g] from E(m) under Rayleigh (RDG-FA) theory."""
+    return 1e6 * 6*np.pi*h * Em / (rho * lam)
+
+def mac2k(mac, lam=LAM, rho=RHOM, n=N, h=H):
+    """k from MAC [m2/g] under Rayleigh (RDG-FA) theory."""
+    Em = mac2Em(mac, lam, rho, h)
+    return Em2k(np.atleast_1d(Em), n)
+
+def k2mac(k, lam=LAM, rho=RHOM, n=N, h=H):
+    """MAC [m2/g] from k under Rayleigh (RDG-FA) theory."""
+    Em = k2Em(k, n)
+    return Em2mac(Em, lam, rho, h)
+
 def k_w2mac_aae(k, w, lam=LAM, rho=RHOM, n=N, h=H):
-    """
-    Converts imaginary refractive index k and its power-law dependence w 
-    to MAC and AAE based on Rayleigh Theory.
-    """
+    """Convert (k, w) to (MAC, AAE) under Rayleigh theory (AAE = w + 1)."""
     aae = w + 1
     mac = k2mac(k, lam, rho, n, h)
     return mac, aae
 
 def mac_aae2k_w(mac, aae, lam=LAM, rho=RHOM, n=N, h=H):
+    """Convert (MAC, AAE) to (k, w) under Rayleigh theory (w = AAE - 1)."""
     w = aae - 1
     k = mac2k(mac, lam, rho, n, h)
     return k, w
 
-
 def qabs2mac(qabs, d=300, rho=RHOM):
+    """MAC [m2/g] from absorption efficiency for a sphere of diameter d [nm]."""
     return (6/4 / rho / d) * 1e6 * qabs
 
-
-def zeta(n, k):
-    return 9 * n / ((n**2 - k**2 + 2)**2 + 4 * n**2 * k**2)
-
-def Em(n, k):
-    """Absorption function from refractive index."""
-    Em = k * zeta(n, k) * (2/3)
-    return Em
-    
 def aae2lamg(aae0=1, lam0=550):
+    """Tauc gap wavelength [nm] implied by a local AAE at lam0."""
     return lam0 * (aae0 + 1) / (aae0 - 1)
 
-def zeta_prime(n, k):
-    return -(4 * k**2 * (-2 + k**2 + n**2)) / (k**4 + 2 * k**2 * (-2 + n**2) + (2 + n**2)**2)
-
-# def Em2k(Em_vec, n=N):
-#     """
-#     Computes the imaginary refractive index (k) given the 
-#     real refractive index (n) and the absorption function E(m).
-#     """
-#     def objective(k, n, target_Em):
-#         return Em(n, k) - target_Em
-
-#     k_results = []
-    
-#     # Iterate through each pair of n and E(m)
-#     for target_Em in Em_vec:
-#         try:
-#             # We search for k between 0 and 2 (typical range for soot)
-#             # brentq requires a sign change between the bounds
-#             k_sol = brentq(objective, 1e-9, 2.0, args=(n, target_Em))
-#             k_results.append(k_sol)
-#         except ValueError:
-#             # Returns NaN if E(m) is physically impossible for that n
-#             k_results.append(np.nan)
-        
-#         return np.array(k_results)
-
-
 def B2k(B, rho=None):
+    """k from Tauc parameter B ([1/cm/eV], or [cm2/g/eV] if rho is given)."""
     if rho is not None:
-        return HBARC / 2 * B**2 * rho/1000  # input is [cm2 / g / eV]
+        return HBARC / 2 * B**2 * rho/1000
     else:
-        return HBARC / 2 * B**2  # input is [1 / cm / eV]
+        return HBARC / 2 * B**2
 
 def k2B(k, rho=None):
+    """Tauc parameter B from k ([1/cm/eV], or [cm2/g/eV] if rho is given)."""
     if rho is not None:
-        return np.sqrt(k / HBARC * 2 / (rho/1000))  # density normalized [cm2 / g / eV]
+        return np.sqrt(k / HBARC * 2 / (rho/1000))
     else:
-        return np.sqrt(k / HBARC * 2)  # [1 / cm / eV]
+        return np.sqrt(k / HBARC * 2)
 
-def Em2k(Em_vec, n=N):
-    """
-    Vectorized computation of the imaginary refractive index (k)
-    using scipy.optimize.newton.
-    """
-    # Ensure inputs are numpy arrays
-    Em_vec = np.atleast_1d(Em_vec)
-    
-    # Define the objective function for arrays
-    def objective(k, n, target_Em):
-        return Em(n, k) - target_Em
 
-    # Filter for values that are above/below peak Em, beyond which a second algorithm is needed. 
-    kmax = minimize_scalar(lambda x: -Em(n, x))['x']
-    Em_split = Em(n, kmax)
-    filter = Em_vec < Em_split
-
-    # Set an initial guess array of the same shape (e.g., 0.5 for soot)
-    x0 = np.full_like(Em_vec[filter], Em_split / 3, dtype=float)
-
-    # Newton's method natively vectorizes if x0 and args are arrays
-    x1 = np.nan * np.ones_like(Em_vec)
-    if np.any(filter):
-        x1[filter] = newton(objective, x0, args=(n, Em_vec[filter]), tol=1e-6, maxiter=100)
-        
-    return x1
-    
-def k2Em(k, n=N):
-    """Simple bridge function to complete "2" functions."""
-    return Em(n, k)
-
-def mac2Em(mac, lam=LAM, rho=RHOM, h=H):
-    return rho * lam / (6 * np.pi * h) * mac * 1e-6
-
-def mac2k(mac, lam=LAM, rho=RHOM, n=N, h=H):
-    Em = mac2Em(mac, lam, rho, h)
-    return Em2k(np.atleast_1d(Em), n)
-
-def Em2mac(Em, lam=LAM, rho=RHOM, h=H):
-    return 1e6 * 6*np.pi*h * Em / (rho * lam)
-
-def k2mac(k, lam=LAM, rho=RHOM, n=N, h=H):
-    Em = k2Em(k, n)
-    return Em2mac(Em, lam, rho, h)
-
-# If no k0, compute from mac0 either =8 or given.
+# Reference k for mature soot (MAC = 8 m2/g at 550 nm).
 K0 = mac2k(8.0, lam=550, rho=RHOM, n=N)[0]
 
+
+# ==== POWER LAW ================================================
+def kw_power(lam, k0, w, lam0=LAM):
+    """Power-law k(lam) = k0 * (lam / lam0)^(-w)."""
+    return k0 * (lam / lam0) ** (-w)
+
+
+# ==== TAUC / URBACH MODELS =====================================
 def tauc(lam, k0=K0, lam_g=np.inf):
+    """Standard Tauc model, k = k0 * (1 - lam / lam_g)^2 (zero beyond lam_g)."""
     lam = np.atleast_1d(lam)
     k = k0 * (1 - lam / lam_g) ** 2
     k[lam > lam_g] = 0
     return k
 
 def urbach(lam, k0, lam_g, lam_u, lam_c):
+    """Urbach (exponential) tail, matched to the Tauc model at lam_c."""
     ku = tauc(lam_c, k0, lam_g)
     return ku * (lam / lam_c) * np.exp(lam_u * (1/lam - 1/lam_c))
 
+def lam_c_fun(lam_g, lam_u):
+    """Tauc/Urbach crossover wavelength giving a continuous first log-derivative."""
+    return 1/2 * (np.sqrt(lam_g**2 + 6 * lam_g * lam_u + lam_u**2) - (lam_g + lam_u))
+
 def tauc_urbach(lam, k0, lam_g, lam_u, lam_c=None):
-    # If lam_c is not provided:
-    # compute it from lam_g and lam_u so the log-derivative is continuous.
+    """
+    Tauc model with an Urbach tail beyond lam_c.
+    If lam_c is not given, it is chosen for a continuous log-derivative.
+    Returns (k, lam_c).
+    """
     if lam_c is None:
         lam_c = lam_c_fun(lam_g, lam_u)
 
-    lam_c = np.ones_like(lam) * lam_c  # to handle potential dimension mismatch with lam
+    lam_c = np.ones_like(lam) * lam_c  # handle dimension mismatch with lam
     lam = np.ones_like(lam_c) * lam
 
-    # Get Tauc and Urbach and combine.=
     k = tauc(lam, k0, lam_g)
     k[lam > lam_c] = urbach(lam, k0, lam_g, lam_u, lam_c)[lam > lam_c]
     return k, lam_c
 
 def w_tauc(lam, lam_g):
+    """Spectral dependence w for the standard Tauc model."""
     return 2 * lam / (lam_g - lam)
 
-def tauc_k_w(w, k0=K0):
-    return k0 * (2 / (w + 2)) ** 2
-
 def w2k_tauc(w, k0=K0):
-    """
-    NOTE: Duplicate of above. Above will be deprecated. 
-    """
+    """k from w along the standard Tauc curve."""
     return k0 * (2 / (w + 2)) ** 2
 
 def k2w_tauc(k, k0=K0):
+    """w from k along the standard Tauc curve."""
     return 2 * (np.sqrt(k0 / k) - 1)
 
-def lam_c_fun(lam_g, lam_u):
-    """The Tauc/Urbach crossover wavelength such that the first log-derivative is continuous."""
-    # return (np.sqrt(lam_u ** 2 + 8 * lam_u * lam_g) - lam_u) / 4
-    return 1/2 * (np.sqrt(lam_g**2 + 6 * lam_g * lam_u + lam_u**2) - (lam_g + lam_u))
 
-def kw_power(lam, k0, w, lam0=LAM):
-    return k0 * (lam / lam0) ** (-w)
-
-
-qabs_fun = np.vectorize(lambda m, lam, d: ps.MieQ(m, lam, d, asCrossSection=False)[2])
-
-def mie_mac(lam, d, k, n=N, rho=RHOM):
-    m = np.atleast_1d(n) + np.atleast_1d(k) * 1j
-    qabs = qabs_fun(m, lam=lam, d=d)
-    mac = qabs2mac(qabs, d=d, rho=rho)
-    return mac
-
-def mie_k(lam, d, k, n=N, rho=RHOM):
-    return mac2k(mie_mac(lam, d, k, n=n, rho=rho), lam=lam, rho=rho, n=n)
-
-def mie_mac_tauc(lam_g, lam, d, n=N, rho=RHOM, **kwargs):
-    k = tauc(lam, lam_g=lam_g, **kwargs)
-    return mie_mac(lam, d=d, k=k, n=n, rho=rho)
-
-
+# ==== LOGNORMAL TAUC MODEL =====================================
 def Phi(z):
-    """
-    Complementary standard normal cdf, 1 - Φ(z).
-    Uses erfc for superior numerical precision with extreme inputs.
-    """
+    """Complementary standard normal cdf, 1 - Φ(z) (via erfc for tail accuracy)."""
     return 0.5 * erfc(z / np.sqrt(2.0))
 
-def phi(z):
-    """Standard normal pdf."""
-    return np.exp(-0.5 * z**2) / np.sqrt(2.0 * np.pi)
-
 def logn_terms(lam_r_hat, sg):
-    # Handle GSD.
+    """Normal-tail terms and moment ratios shared by k_logn and w_logn."""
     s = np.log(sg)
     s2 = s**2
 
     # Term related to negative moment.
     m1 = np.exp(0.5 * s2)
 
-    # Get geometric mean.
+    # Geometric-mean-normalized wavelength.
     lam_r = lam_r_hat / m1
-    
-    # Form intermediate arguments (z-scores)
+
+    # Intermediate arguments (z-scores).
     with np.errstate(divide='ignore', invalid='ignore'):
         log_lam_r = np.log(lam_r)
     zeta0 = (log_lam_r) / s
     zeta1 = (log_lam_r + 1 * s2) / s
     zeta2 = (log_lam_r + 2 * s2) / s
 
-    # Caclulate outputs.
     Phi0 = Phi(zeta0)
     R1 = Phi(zeta1) / Phi(zeta0)
     R2 = Phi(zeta2) / Phi(zeta0)
 
     return Phi0, R1, R2, m1, lam_r
 
-def logn_tauc(*args, **kwargs):
-    return k_logn(*args, **kwargs)
-
 def k_logn(lam_g_hat, sg=None, lam=LAM, k0=K0):
     """
-    Evaluated overdispersed lognormal Tauc model.
+    k for the lognormally dispersed Tauc model.
+    If sg is None, uses the empirical relation sg = 1.25 * (lam_g_hat / 550)^(-1/4).
     """
     if sg is None:
         sg = 1.25 * (lam_g_hat / 550) ** (-1/4)
@@ -265,77 +237,58 @@ def k_logn(lam_g_hat, sg=None, lam=LAM, k0=K0):
     lam_r_hat = lam / lam_g_hat
     Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
-    # Total combined integral value
     k = k0 * Phi0 * (1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat ** 2))
-    k[np.isnan(k)] = 0  # zero values that are sufficiently far in the tail to be effectively zero
-    
+    k[np.isnan(k)] = 0  # values far enough in the tail are effectively zero
+
     return k
-
-def mie_mac_logn_tauc(lam_g_hat, sg, lam, d, n=N, rho=RHOM, k0=K0):
-    k = k_logn(lam_g_hat, sg, lam, k0=k0)
-    return mie_mac(lam, d=d, k=k, n=n, rho=rho)
-
-def w_logn_tauc(*args, **kwargs):
-    return w_logn(*args, **kwargs)
 
 def w_logn(lam_g_hat, sg=None, lam=LAM):
     """
-    Evaluates w = -d(ln k) / d(ln lam) for the logn_tauc system.
+    w = -d(ln k) / d(ln lam) for the lognormally dispersed Tauc model.
+    If sg is None, uses the empirical relation sg = 1.25 * (lam_g_hat / 550)^(-1/4).
     """
     if sg is None:
         sg = 1.25 * (lam_g_hat / 550) ** (-1/4)
-        
+
     lam_r_hat = lam / lam_g_hat
     Phi0, R1, R2, m1, lam_r = logn_terms(lam_r_hat, sg)
 
-    # Numerator components
     numerator = R1 - m1**2 * R2 * lam_r_hat
-    
-    # Denominator components
     denominator = 1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat ** 2)
-    
-    # Return w = - d(ln k) / d(ln lam)
+
     with np.errstate(divide='ignore', invalid='ignore'):
         w = 2 * lam_r_hat * numerator / denominator
     w[denominator == 0] = 0
-    
+
     return w
 
 def solver_lam(target, model, max_iter=50, z_low=-10.0, z_high=10.0):
-    """
-    General solver for lam_r_hat using vectorized bisection method.
-    """
-    # Initialize search bounds in log-space: z = ln(lam_r_hat).
+    """Vectorized log-space bisection solving model(x) = target for x (e.g., lam / lam_g_hat)."""
     z_low = np.full_like(target, z_low)
     z_high = np.full_like(target, z_high)
 
-    # Helper to evaluate the model given z.
     def evaluate_model(z):
         return model(np.exp(z))
 
-    # Compute initial residuals at the lower bound.
     f_low = evaluate_model(z_low) - target
 
-    # Vectorized bisection loop.
     for _ in range(max_iter):
         z_mid = 0.5 * (z_low + z_high)
         f_mid = evaluate_model(z_mid) - target
 
-        # Check signs to determine which half-interval to keep for each element.
+        # Keep the half-interval containing the sign change.
         same_sign = np.sign(f_mid) == np.sign(f_low)
         z_low = np.where(same_sign, z_mid, z_low)
         f_low = np.where(same_sign, f_mid, f_low)
         z_high = np.where(same_sign, z_high, z_mid)
 
-    # Final solution is the midpoint of the narrowed bounds.
     z_sol = 0.5 * (z_low + z_high)
+    return np.exp(z_sol)
 
-    return np.exp(z_sol)  # w.g., lambda / hat_lambda_g
-
-def k2lam_g_logn(k_target, sg, lam, k0=K0):
+def k2lamg_logn(k_target, sg, lam, k0=K0):
     """
-    Vectorized solver for lam_g_hat from k.
-    Accepts arrays of any shape; k_target, sg and lam are broadcast together.
+    Solve for lam_g_hat given k (lognormal Tauc model).
+    k_target, sg and lam are broadcast together; returns inf where k >= k0.
     """
     k_target, sg, lam = np.broadcast_arrays(np.asarray(k_target, dtype=float),
                                             np.asarray(sg, dtype=float),
@@ -350,74 +303,29 @@ def k2lam_g_logn(k_target, sg, lam, k0=K0):
 
     return lam_hat
 
-def w2lam_g_logn(w_target, sg, lam):
-    """
-    Vectorized solver for lam_g_hat from w.
-    """
+def w2lamg_logn(w_target, sg, lam):
+    """Solve for lam_g_hat given w (lognormal Tauc model)."""
     w = w_target.copy()
-    model = lambda lam_r_hat: w_logn(1, sg, lam_r_hat)
-
-    lam_r_hat = solver_lam(w, model)
-
-    lam_hat = lam / lam_r_hat
-
-    return lam_hat
+    lam_r_hat = solver_lam(w, lambda lam_r_hat: w_logn(1, sg, lam_r_hat))
+    return lam / lam_r_hat
 
 def k2sg_logn(k_target, lam_r_hat, k0=K0):
-    """
-    Vectorized solver for lam_g_hat from k.
-    """
+    """Solve for sg given k and lam_r_hat = lam / lam_g_hat (lognormal Tauc model)."""
     k = k_target.copy()
-    sg = solver_lam(k, lambda sg: k_logn(1, sg, lam_r_hat, k0=k0), z_low=0)
-    return sg
-
+    return solver_lam(k, lambda sg: k_logn(1, sg, lam_r_hat, k0=k0), z_low=0)
 
 def k2w_logn(k, sg, lam, k0=K0):
-    """
-    Directly converts k values to w values by solving for the corresponding lam_g.
-    """
-    lam_g_hat = k2lam_g_logn(k, sg, lam, k0=k0)
+    """w from k at fixed sg (lognormal Tauc model)."""
+    lam_g_hat = k2lamg_logn(k, sg, lam, k0=k0)
     return w_logn(lam_g_hat, sg, lam)
 
 def w2k_logn(w, sg, lam, k0=K0):
-    """
-    Directly converts w values to k values by solving for the corresponding lam_g.
-    """
-    lam_g_hat = w2lam_g_logn(w, sg, lam)
+    """k from w at fixed sg (lognormal Tauc model)."""
+    lam_g_hat = w2lamg_logn(w, sg, lam)
     return k_logn(lam_g_hat, sg, lam, k0=k0)
 
-def taucplot_logn(E, Eg_bar, sg, k0=K0):
-    """
-    Calculates (k*E)^(1/2) for the modified logn Tauc model.
-    
-    Parameters:
-    -----------
-    E : float or np.ndarray
-        Photon energy array (eV).
-    Eg_bar : float
-        Mean band gap energy (eV).
-    k0 : float
-        Absorption constant.
-    sg : float
-        Lognormal dispersion parameter (geometric standard deviation).
-        
-    Returns:
-    --------
-    np.ndarray
-        The computed (k*E)^(1/2) values.
-    """
-    E = np.asarray(E, dtype=float)
-
-    lam_g_hat = E2lam(Eg_bar)
-    lam = E2lam(E)
-
-    k = logn_tauc(lam_g_hat, sg, lam, k0=k0)
-    alp = 4 * np.pi / (lam) * k
-    
-    return np.sqrt(alp * E)
-
 def kw2lamg_sg_logn(k, w, lam, k0=K0, sg_low=1.0 + 1e-6, sg_high=20.0,
-                     max_iter=60, tol=1e-10):
+                    max_iter=60, tol=1e-10):
     """
     Solve k = k_logn(lam_g_hat, sg, lam) and w = w_logn(lam_g_hat, sg, lam)
     for (lam_g_hat, sg).
@@ -426,7 +334,7 @@ def kw2lamg_sg_logn(k, w, lam, k0=K0, sg_low=1.0 + 1e-6, sg_high=20.0,
     they are broadcast together and the outputs have the broadcast shape.
 
     No closed form exists (Gaussian tail integrals), so use a nested solve:
-      inner: for a trial sg, lam_g_hat(sg) is fixed by k (k2lam_g_logn)
+      inner: for a trial sg, lam_g_hat(sg) is fixed by k (k2lamg_logn)
       outer: bisection on log(sg) so that w_logn(lam_g_hat(sg), sg) = w
     At fixed k, w decreases monotonically with sg, so the root is unique.
 
@@ -444,7 +352,7 @@ def kw2lamg_sg_logn(k, w, lam, k0=K0, sg_low=1.0 + 1e-6, sg_high=20.0,
     sg = np.full(k.shape, np.nan)
 
     def w_of_sg(k_, lam_, sg_):
-        return w_logn(k2lam_g_logn(k_, sg_, lam_, k0=k0), sg_, lam_)
+        return w_logn(k2lamg_logn(k_, sg_, lam_, k0=k0), sg_, lam_)
 
     # Entries with a possible solution.
     idx = np.flatnonzero(np.isfinite(k) & np.isfinite(w) & (k > 0) & (k < k0))
@@ -471,166 +379,43 @@ def kw2lamg_sg_logn(k, w, lam, k0=K0, sg_low=1.0 + 1e-6, sg_high=20.0,
 
         sg_v = np.exp(0.5 * (lo + hi))
         sg[idx] = sg_v
-        lam_g[idx] = k2lam_g_logn(kv, sg_v, lv, k0=k0)
+        lam_g[idx] = k2lamg_logn(kv, sg_v, lv, k0=k0)
 
     return lam_g.reshape(shape), sg.reshape(shape)
 
-
-# ==== PROBIT CUTOFF ===========================
-def probit_sigmoid(lam_g, lam_tr=400, alpha=5):
-    """Underlying probit weight S(lam_g) = Φ_cdf[alpha * ln(lam_g / lam_tr)]."""
-    return Phi(-alpha * np.log(lam_g / lam_tr))
-
-def Phi2(h, k, rho):
+def taucplot_logn(E, Eg_bar, sg, k0=K0):
     """
-    Upper-tail bivariate standard normal cdf, P(X >= h, Y >= k) for Corr(X, Y) = rho.
-    Evaluated via Owen's T-function for full NumPy broadcasting and tail accuracy.
-    Note: Phi2(h, k, rho) = Φ_2(-h, -k; rho) in standard lower-tail notation.
+    Tauc-plot ordinate (alpha * E)^(1/2) for the lognormal Tauc model.
+
+    E : photon energy [eV]; Eg_bar : mean band gap [eV];
+    sg : geometric standard deviation; k0 : absorption constant.
     """
-    h, k, rho = np.broadcast_arrays(np.asarray(h, dtype=float),
-                                    np.asarray(k, dtype=float),
-                                    np.asarray(rho, dtype=float))
+    E = np.asarray(E, dtype=float)
 
-    # Handle degenerate limits cleanly
-    with np.errstate(divide='ignore', invalid='ignore'):
-        denom = np.sqrt(1.0 - rho**2)
-        ah = (k - rho * h) / (h * denom)
-        ak = (h - rho * k) / (k * denom)
+    lam_g_hat = E2lam(Eg_bar)
+    lam = E2lam(E)
 
-    # Quadrant sign correction for Owen's T identity
-    delta = np.where((h * k > 0) | ((h * k == 0) & ((h + k) >= 0)), 0.0, 0.5)
+    k = k_logn(lam_g_hat, sg, lam, k0=k0)
+    alp = 4 * np.pi / (lam) * k
 
-    # At h == 0 or k == 0, T(0, inf) = 1/4, so the T term vanishes cleanly
-    Th = np.where(h == 0.0, 0.0, owens_t(h, ah))
-    Tk = np.where(k == 0.0, 0.0, owens_t(k, ak))
-
-    res = 0.5 * (Phi(h) + Phi(k)) - Th - Tk - delta
-
-    # Enforce exact boundary limits for +/- inf inputs
-    res = np.where(np.isposinf(h) | np.isposinf(k), 0.0, res)
-    res = np.where(np.isneginf(h), Phi(k), res)
-    res = np.where(np.isneginf(k), Phi(h), res)
-    return np.clip(res, 0.0, 1.0)
-
-def logn_probit_terms(lam_r_hat, lam_tr_r_hat, sg, alpha):
-    """
-    Compute bivariate normal terms and moment ratios for the probit-weighted
-    overdispersed lognormal Tauc model.
-    """
-    # Handle GSD.
-    s = np.log(sg)
-    s2 = s**2
-
-    # Term related to negative moment.
-    m1 = np.exp(0.5 * s2)
-
-    # Get geometric-mean-normalized wavelengths.
-    lam_r = lam_r_hat / m1
-    lam_tr_r = lam_tr_r_hat / m1
-
-    # Probit slope in standardized z-space and bivariate correlation.
-    m = alpha * s
-    norm_factor = np.sqrt(1.0 + m**2)
-    rho = m / norm_factor
-
-    # Form intermediate arguments (z-scores for lower bound and probit threshold).
-    with np.errstate(divide='ignore', invalid='ignore'):
-        log_lam_r = np.log(lam_r)
-        log_lam_tr_r = np.log(lam_tr_r)
-
-    zeta0 = log_lam_r / s
-    zeta1 = (log_lam_r + 1.0 * s2) / s
-    zeta2 = (log_lam_r + 2.0 * s2) / s
-
-    eta0 = (alpha * log_lam_tr_r) / norm_factor
-    eta1 = (alpha * (log_lam_tr_r + 1.0 * s2)) / norm_factor
-    eta2 = (alpha * (log_lam_tr_r + 2.0 * s2)) / norm_factor
-
-    # Calculate bivariate outputs (upper-tail Phi2(zeta, eta, rho) == Φ_2(-zeta, -eta; rho)).
-    Phi0 = Phi2(zeta0, eta0, rho)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        R1 = Phi2(zeta1, eta1, rho) / Phi0
-        R2 = Phi2(zeta2, eta2, rho) / Phi0
-
-    return Phi0, R1, R2, m1, lam_r
-
-def logn_probit_tauc(*args, **kwargs):
-    return k_logn_probit(*args, **kwargs)
-
-def k_logn_probit(lam_g_hat, sg, lam, lam_tr=400, alpha=5, k0=K0):
-    """
-    Evaluated overdispersed lognormal Tauc model with a probit sigmoid
-    cutoff centered at lam_tr with steepness alpha in ln(lam_g).
-    """
-    lam_r_hat = lam / lam_g_hat
-    lam_tr_r_hat = lam_tr / lam_g_hat
-    Phi0, R1, R2, m1, lam_r = logn_probit_terms(lam_r_hat, lam_tr_r_hat, sg, alpha)
-
-    # Total combined integral value (identical algebraic structure to k_logn)
-    k = k0 * Phi0 * (1.0 - 2.0 * R1 * lam_r_hat + m1**2 * R2 * (lam_r_hat**2))
-    k = np.where(np.isnan(k), 0.0, k)  # zero values sufficiently far in the tail
-
-    return k
-
-def _dPhi2_dlnlam(zeta, eta, s, rho):
-    """Derivative of upper-tail Phi2(zeta, eta, rho) with respect to ln(lam)."""
-    cond_scale = np.sqrt(1.0 - rho**2)
-    return -(phi(zeta) / s) * Phi((eta - rho * zeta) / cond_scale)
-
-def w_logn_probit(lam_g_hat, sg, lam, lam_tr=400, alpha=5):
-    """Evaluate w = -d(ln k)/d(ln lam) for the probit-weighted lognormal Tauc model."""
-    s = np.log(sg)
-    s2 = s**2
-    m1 = np.exp(0.5 * s2)
-    m = alpha * s
-    norm_factor = np.sqrt(1.0 + m**2)
-    rho = m / norm_factor
-
-    x = lam / lam_g_hat
-    lam_r = x / m1
-    lam_tr_r = (lam_tr / lam_g_hat) / m1
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        log_lam_r = np.log(lam_r)
-        log_lam_tr_r = np.log(lam_tr_r)
-
-    zeta0 = log_lam_r / s
-    zeta1 = (log_lam_r + s2) / s
-    zeta2 = (log_lam_r + 2.0 * s2) / s
-
-    eta0 = (alpha * log_lam_tr_r) / norm_factor
-    eta1 = (alpha * (log_lam_tr_r + s2)) / norm_factor
-    eta2 = (alpha * (log_lam_tr_r + 2.0 * s2)) / norm_factor
-
-    P0 = Phi2(zeta0, eta0, rho)
-    P1 = Phi2(zeta1, eta1, rho)
-    P2 = Phi2(zeta2, eta2, rho)
-
-    dP0 = _dPhi2_dlnlam(zeta0, eta0, s, rho)
-    dP1 = _dPhi2_dlnlam(zeta1, eta1, s, rho)
-    dP2 = _dPhi2_dlnlam(zeta2, eta2, s, rho)
-
-    F = P0 - 2.0 * x * P1 + (m1**2) * (x**2) * P2
-    dF = dP0 - 2.0 * x * (P1 + dP1) + (m1**2) * (x**2) * (2.0 * P2 + dP2)
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        w = -dF / F
-    return np.where(np.isnan(w), 0.0, w)
+    return np.sqrt(alp * E)
 
 
-# ==== MIXTURES ===========================
+# ==== BrC/BC MIXTURES ==========================================
 def k_mix(lam_g, f_brC, lam, k0=K0):
+    """k for a mixture: (1 - f_brC) flat BC plus f_brC Tauc BrC with gap lam_g."""
     return k0 * (1 - f_brC + f_brC * (1 - lam / lam_g)**2)
 
 def k2w_mix(k, f_brC, k0=K0):
+    """w from k for the BrC/BC mixture model."""
     K = k / k0
     term = K - 1.0 + f_brC
-    term = np.maximum(term, 0.0)  # Guard against negative values
+    term = np.maximum(term, 0.0)  # guard against negative values
 
-    w = (2.0 / K) * (np.sqrt(f_brC * term) - term)
-    return w
+    return (2.0 / K) * (np.sqrt(f_brC * term) - term)
 
 def w2k_mix(w, f_brC, k0=K0, branch="plus"):
+    """k from w for the BrC/BC mixture model (choose root via branch)."""
     w_plus_2 = w + 2.0
 
     discriminant = f_brC * (f_brC - w * w_plus_2 * (1.0 - f_brC))
@@ -643,225 +428,83 @@ def w2k_mix(w, f_brC, k0=K0, branch="plus"):
 
     return k0 * K
 
-def k2lam_g_mix(k, f_brC, lam, k0=K0):
-    """Compute critical wavelength (lambda_g) from absorption coefficient (k_lambda)."""
+def k2lamg_mix(k, f_brC, lam, k0=K0):
+    """Gap wavelength lam_g from k for the BrC/BC mixture model."""
     K = k / k0
     term = (K - 1.0 + f_brC) / f_brC
-    term = np.maximum(term, 0.0)  # Guard against negative values
+    term = np.maximum(term, 0.0)  # guard against negative values
 
-    # lambda_g = lambda / (1 - sqrt(...))
-    denom = 1.0 - np.sqrt(term)
-    return lam / denom
+    return lam / (1.0 - np.sqrt(term))
 
-def w2lam_g_mix(w, f_brC, lam, branch="plus"):
+def w2lamg_mix(w, f_brC, lam, branch="plus"):
+    """Gap wavelength lam_g from w for the BrC/BC mixture model (choose root via branch)."""
     w_plus_2 = w + 2.0
     w_plus_1 = w + 1.0
 
     discriminant = (w_plus_1 ** 2) - (w * w_plus_2 / f_brC)
     discriminant = np.maximum(discriminant, 0.0)
 
-    if branch == "plus":
-        sqrt_disc = np.sqrt(discriminant)
-    else:
-        sqrt_disc = -np.sqrt(discriminant)
+    sqrt_disc = np.sqrt(discriminant) if branch == "plus" else -np.sqrt(discriminant)
 
-    denom = w_plus_1 + sqrt_disc
-    return lam * w_plus_2 / denom
+    return lam * w_plus_2 / (w_plus_1 + sqrt_disc)
 
 
+# ==== MIE THEORY (requires PyMieScatt) =========================
+qabs_fun = np.vectorize(lambda m, lam, d: ps.MieQ(m, lam, d, asCrossSection=False)[2])
 
-def weibull_params(median, gsd):
+def mie_mac(lam, d, k, n=N, rho=RHOM):
+    """MAC [m2/g] of a sphere of diameter d [nm] from Mie theory."""
+    if ps is None:
+        raise ImportError('mie_* functions require PyMieScatt (pip install PyMieScatt).')
+    m = np.atleast_1d(n) + np.atleast_1d(k) * 1j
+    qabs = qabs_fun(m, lam=lam, d=d)
+    return qabs2mac(qabs, d=d, rho=rho)
+
+def mie_k(lam, d, k, n=N, rho=RHOM):
+    """Apparent (Rayleigh-equivalent) k implied by the Mie MAC of a sphere."""
+    return mac2k(mie_mac(lam, d, k, n=n, rho=rho), lam=lam, rho=rho, n=n)
+
+def mie_mac_tauc(lam_g, lam, d, n=N, rho=RHOM, **kwargs):
+    """Mie MAC [m2/g] of a sphere with k from the standard Tauc model."""
+    k = tauc(lam, lam_g=lam_g, **kwargs)
+    return mie_mac(lam, d=d, k=k, n=n, rho=rho)
+
+def mie_mac_logn(lam_g_hat, sg, lam, d, n=N, rho=RHOM, k0=K0):
+    """Mie MAC [m2/g] of a sphere with k from the lognormal Tauc model."""
+    k = k_logn(lam_g_hat, sg, lam, k0=k0)
+    return mie_mac(lam, d=d, k=k, n=n, rho=rho)
+
+
+# ==== PLOTTING =================================================
+def add_saleh_boxes(as_mac_aae=False, colors="bright", w_offset=0, alpha=0.8, lam=LAM):
     """
-    Computes exact Weibull shape (k) and scale (lambda) from median and GSD.
-    
-    Parameters
-    ----------
-    median : float
-        Median of the distribution (m).
-    gsd : float
-        Geometric standard deviation (sigma_g > 1).
+    Add the Saleh (2020) BrC classes (VW, W, M, S) as boxes to the current axes.
+    If as_mac_aae, boxes are drawn in MAC [m2/g] at lam and AAE instead of k and w.
     """
-    ln_gsd = np.log(gsd)
-    
-    # Exact analytical expression for shape parameter k
-    # k = np.pi / (np.sqrt(6.0) * ln_gsd)  # precise lognormal comparison
-    k = 0.89 / ln_gsd # best approx. for upper tail
-    kinv = ln_gsd / 0.89
-    
-    # Scale parameter lambda
-    lmbda = median / (np.log(2.0)**(kinv))
-    
-    return k, kinv, lmbda
-
-def weibull_tauc(lam_g, sg, lam, k0=K0):
-    """
-    Evaluates I = integral_l^infty (1 - l/x)^2 * WeibullPDF(x) dx
-    given the median and GSD of the Weibull distribution.
-    """
-    k, kinv, lmbda = weibull_params(lam_g, sg)
-    
-    z = lam / lmbda
-    t0 = z**k
-
-    s1 = 1.0 - 1.0 * kinv
-    s2 = 1.0 - 2.0 * kinv
-
-    gamma1 = gammaincc(s1, t0) * gamma(s1)
-    gamma2 = gammaincc(s2, t0) * gamma(s2)
-
-    return k0 * (np.exp(-t0) - 2.0 * z * gamma1 + (z**2) * gamma2)
-
-def w_weibull_tauc(lam_g, sg, lam):
-    """
-    Evaluates S = d ln I / d ln l given the median and GSD
-    of the Weibull distribution.
-    """
-    k, kinv, lmbda = weibull_params(lam_g, sg)
-
-    z = lam / lmbda
-    t0 = z**k
-
-    s1 = 1.0 - 1.0 * kinv
-    s2 = 1.0 - 2.0 * kinv
-
-    gamma1 = gammaincc(s1, t0) * gamma(s1)
-    gamma2 = gammaincc(s2, t0) * gamma(s2)
-
-    numerator = 2.0 * z * gamma1 - 2.0 * (z**2) * gamma2
-    denominator = np.exp(-t0) - 2.0 * z * gamma1 + (z**2) * gamma2
-
-    return numerator / denominator
-
-
-def gamma_params(mode, gsd):
-    """
-    Calculates Gamma parameters (alpha, theta) from Mode (x_m) and GSD (sigma_g).
-    """
-    ln_gsd = np.log(gsd)
-    rel_var = np.exp(ln_gsd**2) - 1.0  # 1 / alpha
-    
-    alpha = 1.0 / rel_var
-    
-    if alpha <= 1.0:
-        raise ValueError("GSD is too large (GSD >= 2.028); mode of Gamma distribution is at 0.")
-        
-    theta = mode / (alpha - 1.0)
-    
-    return alpha, theta
-
-def gamma_tauc(lam_g, sg, lam, k0=K0):
-    """
-    Evaluates I = integral_l^infty (1 - g/x)^2 * GammaPDF(x; alpha, theta) dx
-    """
-    alpha, theta = gamma_params(lam_g, sg)
-    z = lam / theta  # dimensionless variable
-    
-    # Q(s, z) = gammaincc(s, z)
-    Q0 = gammaincc(alpha, z)
-    
-    # Upper incomplete gamma values: Gamma(s, z) = gammaincc(s, z) * gamma(s)
-    Gamma1 = gammaincc(alpha - 1.0, z) * gamma(alpha - 1.0)
-    Gamma2 = gammaincc(alpha - 2.0, z) * gamma(alpha - 2.0)
-    
-    term1 = Q0
-    term2 = -2.0 * z * (Gamma1 / gamma(alpha))
-    term3 = (z**2) * (Gamma2 / gamma(alpha))
-    
-    return k0 * (term1 + term2 + term3)
-
-
-def get_nanochar_rho(T):
-    """
-    Calculates temperature-dependent density in kg/m3,
-    based on the 2026 NRC nanochar manuscript.
-    """
-    a0 = 1356.0  # kg/m^3
-    a1 = 1672.0  # kg/m^3
-    b  = 0.007   # /°C
-    c  = 3.25    # [-]
-
-    rho_kg_m3 = a0 + (a1 - a0) * (0.5 + 0.5 * erf(b * T - c))
-
-    return rho_kg_m3
-
-
-
-
-def add_saleh_boxes(as_mac_aae=False, colors="bright", w_offset=0, alpha=0.8):
-    """Add Saleh (2020) boxes to the current plot."""
-
     names = ['VW', 'W', 'M', 'S']
     if colors == "bright":
         colors = ['#F6B18B', '#E03143', '#6E1F57', '#03051A']
     else:  # Saleh colors
         colors = ['#FBF4B7', '#F5C174', '#EE9817', '#975D07']
-    
+
     box_edges = np.array([[1e-4, 9], [1e-3, 6], [1e-2, 4], [1e-1, 1.5], [10**(-0.5), 0.5]])
     box_edges[:, 1] = box_edges[:, 1] + w_offset  # add offset, e.g., +2 for some plots
 
-    if as_mac_aae:  # then convert boxes to MAC and AAE
-        box_edges[:,1] = box_edges[:,1] + 1  # w to AAE
-        box_edges[:,0] = tools.k2mac(box_edges[:,0], lam=550, h=1., n=1.6, rho=1200)  # k to MAC, rho=1200 ~ MAC in Saleh table
-        box_edges[:,0] = box_edges[:,0] * (550/lam) ** box_edges[:,1]  # switch wavelengths 550 -> lam
+    if as_mac_aae:  # convert boxes to MAC and AAE
+        box_edges[:, 1] = box_edges[:, 1] + 1  # w to AAE
+        box_edges[:, 0] = k2mac(box_edges[:, 0], lam=550, h=1., n=1.6, rho=1200)  # rho=1200 ~ MAC in Saleh table
+        box_edges[:, 0] = box_edges[:, 0] * (550/lam) ** box_edges[:, 1]  # switch wavelengths 550 -> lam
 
-    import matplotlib.patches as patches
     for ii, edge in enumerate(box_edges):
         if ii == len(box_edges)-1: continue
         if ii == 1: edge[1] = edge[1] + 1
         square = patches.Rectangle(
             (edge[0], edge[1]),
-            width=box_edges[ii+1][0]-edge[0], # equal width and height make it a square
-            height=box_edges[ii+1][1]-edge[1], 
+            width=box_edges[ii+1][0]-edge[0],
+            height=box_edges[ii+1][1]-edge[1],
             facecolor=colors[ii],
             alpha=alpha,
             zorder=0,  # place behind data
             label=f'{names[ii]}-BrC'
         )
         plt.gca().add_patch(square)
-
-
-# --------------------- COLORMAP FUNCTIONS ----------------------
-import matplotlib.cm as cm  # matplotlib
-import seaborn as sns
-def get_cmap(spec, n, usage=1):
-    try:
-        palette = sns.color_palette(spec, as_cmap=True)  # for seaborn
-    except:
-        try:
-            import cmasher as cmr  # cmasher (only load if get this fas)
-            palette = cm.get_cmap(spec)  # for cmasher
-        except:
-            try:
-                palette = cm.get_cmap('cmr.' + spec)  # for standard matplotlib
-            except:
-                print('Colormap not found!')
-                palette = None
-
-    # Get colors for lines from colormap.
-    c = np.linspace(0, 1, n)
-    cmap = palette((c - np.min(c)) / (np.max(c) - np.min(c)) * usage)
-
-    return palette, cmap
-
-def plot_sweep(x, y, c=None, cmap='rocket', usage=0.9, **kwargs):
-    """
-    Sweep through a colormap when generating a line plot.
-    usage : number between 0 and 1 that determines the amount of the colormap to use
-    """
-
-    # Get overlapping dimension (handles if data is transposed).
-    dim = np.where(np.asarray(np.shape(y)) != len(x))[0][0]
-    if dim == 0:
-        y = y.T
-
-    n = np.shape(y)[1]  # number of series
-    cm = get_cmap(cmap)[0]  # get colormap
-
-    # Get colors for lines from colormap.
-    if c is None:
-        c = np.linspace(0, 1, n)
-    cm = cm((c - np.min(c)) / (np.max(c) - np.min(c)) * usage)
-
-    # Finally, plot using loop.
-    for ii in range(n):
-        plt.plot(x, y[:,ii], color=cm[ii], label=str(c[ii]), **kwargs)
